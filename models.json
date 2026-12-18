@@ -1,0 +1,29 @@
+[
+  {
+    "id": "gym",
+    "title": "Gym",
+    "file": "/models/gym.onnx",
+    "size": 320,
+    "labels": [
+      "gym"
+    ]
+  },
+  {
+    "id": "calisthenics",
+    "title": "Calisthenics",
+    "file": "/models/calisthenics.onnx",
+    "size": 320,
+    "labels": [
+      "calisthenics"
+    ]
+  },
+  {
+    "id": "bodybuilding",
+    "title": "Bodybuilding",
+    "file": "/models/bodybuilding.onnx",
+    "size": 320,
+    "labels": [
+      "bodybuilding"
+    ]
+  }
+]
