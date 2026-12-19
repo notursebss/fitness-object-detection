@@ -1,85 +1,198 @@
-"use strict";
+// public/detector.js
+const sessions = new Map();
+const CLASS_COLORS = {
+  gym: "#22c55e",
+  calisthenics: "#3b82f6",
+  bodybuilding: "#f97316",
+};
 
-const Detector = (() => {
-  function prepare(photo, size) {
-    const w = photo.naturalWidth;
-    const h = photo.naturalHeight;
-    const scale = Math.min(size / w, size / h);
-    const dw = Math.max(1, Math.round(w * scale));
-    const dh = Math.max(1, Math.round(h * scale));
-    const left = Math.floor((size - dw) / 2);
-    const top = Math.floor((size - dh) / 2);
-    const canvas = document.createElement("canvas");
-    canvas.width = canvas.height = size;
-    const ctx = canvas.getContext("2d", {willReadFrequently: true});
-    ctx.fillStyle = "rgb(114,114,114)";
-    ctx.fillRect(0, 0, size, size);
-    ctx.drawImage(photo, left, top, dw, dh);
-    const rgba = ctx.getImageData(0, 0, size, size).data;
-    const plane = size * size;
-    const rgb = new Float32Array(3 * plane);
-    for (let i = 0; i < plane; i++) {
-      rgb[i] = rgba[4 * i] / 255;
-      rgb[plane + i] = rgba[4 * i + 1] / 255;
-      rgb[2 * plane + i] = rgba[4 * i + 2] / 255;
-    }
-    return {tensor: new ort.Tensor("float32", rgb, [1, 3, size, size]), left, top,
-      sx: dw / w, sy: dh / h, w, h};
+const offscreen = document.createElement("canvas");
+const offCtx = offscreen.getContext("2d", { willReadFrequently: true });
+
+export async function loadModels() {
+  const res = await fetch("/api/models", { cache: "no-store" });
+  if (!res.ok) {
+    throw new Error(`Failed to load /api/models (HTTP ${res.status})`);
+  }
+  const raw = await res.json();
+  const list = Array.isArray(raw) ? raw : raw.models || raw.detectors || [];
+  if (!list.length) {
+    throw new Error("No models returned by /api/models.");
+  }
+  return list.map((m) => ({
+    id: String(m.id || m.name || m.title).toLowerCase(),
+    title: m.title || m.label || m.id,
+    file: m.file || m.path || m.url || `/models/${m.id}.onnx`,
+    size: Number(m.size || m.inputSize || 320),
+    labels: Array.isArray(m.labels) && m.labels.length
+      ? m.labels
+      : [m.label || m.id],
+  }));
+}
+
+export async function getSession(model) {
+  if (!window.ort) {
+    throw new Error("ONNX Runtime Web (ort) did not load. Check your vendor <script> tag.");
+  }
+  if (!sessions.has(model.id)) {
+    window.ort.env.wasm.wasmPaths = "/vendor/";
+    window.ort.env.wasm.numThreads = 1;
+    const session = await window.ort.InferenceSession.create(model.file, {
+      executionProviders: ["wasm"],
+    });
+    sessions.set(model.id, session);
+  }
+  return sessions.get(model.id);
+}
+
+function prepareLetterbox(sourceEl, origW, origH, size) {
+  offscreen.width = size;
+  offscreen.height = size;
+  offCtx.fillStyle = "rgb(114, 114, 114)";
+  offCtx.fillRect(0, 0, size, size);
+
+  const scale = Math.min(size / origW, size / origH);
+  const drawW = Math.round(origW * scale);
+  const drawH = Math.round(origH * scale);
+  const padX = Math.floor((size - drawW) / 2);
+  const padY = Math.floor((size - drawH) / 2);
+
+  offCtx.drawImage(sourceEl, 0, 0, origW, origH, padX, padY, drawW, drawH);
+
+  const { data } = offCtx.getImageData(0, 0, size, size);
+  const area = size * size;
+  const input = new Float32Array(3 * area);
+  for (let i = 0; i < area; i++) {
+    input[i] = data[i * 4] / 255;
+    input[area + i] = data[i * 4 + 1] / 255;
+    input[2 * area + i] = data[i * 4 + 2] / 255;
   }
 
-  function overlap(a, b) {
-    const width = Math.max(0, Math.min(a.right, b.right) - Math.max(a.left, b.left));
-    const height = Math.max(0, Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top));
-    const intersection = width * height;
-    const area = box => (box.right - box.left) * (box.bottom - box.top);
-    return intersection / (area(a) + area(b) - intersection || 1);
-  }
+  return {
+    tensor: new window.ort.Tensor("float32", input, [1, 3, size, size]),
+    scale,
+    padX,
+    padY,
+    origW,
+    origH,
+  };
+}
 
-  function decode(output, model, frame, confidence) {
-    const [batch, channels, count] = output.dims;
-    if (output.dims.length !== 3 || batch !== 1 || channels !== 4 + model.labels.length) {
-      throw new Error("Output shape and label count differ. Export with the lab script.");
+function iou(a, b) {
+  const x1 = Math.max(a.x1, b.x1);
+  const y1 = Math.max(a.y1, b.y1);
+  const x2 = Math.min(a.x2, b.x2);
+  const y2 = Math.min(a.y2, b.y2);
+  const inter = Math.max(0, x2 - x1) * Math.max(0, y2 - y1);
+  const areaA = Math.max(0, a.x2 - a.x1) * Math.max(0, a.y2 - a.y1);
+  const areaB = Math.max(0, b.x2 - b.x1) * Math.max(0, b.y2 - b.y1);
+  const union = areaA + areaB - inter;
+  return union > 0 ? inter / union : 0;
+}
+
+function nms(candidates, iouThresh = 0.45) {
+  const sorted = [...candidates].sort((a, b) => b.score - a.score);
+  const keep = [];
+  for (const box of sorted) {
+    if (keep.every((k) => k.label !== box.label || iou(k, box) < iouThresh)) {
+      keep.push(box);
     }
-    const data = output.data;
-    const candidates = [];
-    const limit = (n, max) => Math.max(0, Math.min(n, max));
-    for (let i = 0; i < count; i++) {
-      let cls = 0;
-      for (let j = 1; j < model.labels.length; j++) {
-        if (data[(4+j)*count+i] > data[(4+cls)*count+i]) cls = j;
+  }
+  return keep;
+}
+
+export async function detectElement(model, sourceEl, origW, origH, iouThresh = 0.45) {
+  const session = await getSession(model);
+  const frame = prepareLetterbox(sourceEl, origW, origH, model.size);
+
+  const t0 = performance.now();
+  const output = await session.run({ [session.inputNames[0]]: frame.tensor });
+  const inferenceMs = +(performance.now() - t0).toFixed(2); // client-side WASM only
+
+  const out = output[session.outputNames[0]];
+  const [, d1, d2] = out.dims;
+  const transposed = d1 > d2; // supports both [1, 5, 2100] and [1, 2100, 5]
+  const channels = transposed ? d2 : d1;
+  const numBoxes = transposed ? d1 : d2;
+  const numClasses = channels - 4;
+  const data = out.data;
+
+  const at = (ch, idx) => (transposed ? data[idx * channels + ch] : data[ch * numBoxes + idx]);
+  const candidates = [];
+
+  for (let i = 0; i < numBoxes; i++) {
+    let bestCls = 0;
+    let bestScore = 0;
+    for (let c = 0; c < numClasses; c++) {
+      const score = at(4 + c, i);
+      if (score > bestScore) {
+        bestScore = score;
+        bestCls = c;
       }
-      const score = data[(4+cls)*count+i];
-      if (!(score >= confidence)) continue;
-      const cx = data[i], cy = data[count+i], w = data[2*count+i], h = data[3*count+i];
-      const left = limit((cx - w/2 - frame.left) / frame.sx, frame.w);
-      const right = limit((cx + w/2 - frame.left) / frame.sx, frame.w);
-      const top = limit((cy - h/2 - frame.top) / frame.sy, frame.h);
-      const bottom = limit((cy + h/2 - frame.top) / frame.sy, frame.h);
-      if (right > left && bottom > top) {
-        candidates.push({left, top, right, bottom, cls, score, label: model.labels[cls], model: model.title});
-      }
     }
-    candidates.sort((a, b) => b.score - a.score);
-    const kept = [];
-    for (const box of candidates) {
-      if (!kept.some(other => other.cls === box.cls && overlap(other, box) > 0.45)) kept.push(box);
-      if (kept.length >= 300) break;
-    }
-    return kept;
+    if (bestScore < 0.05) continue; // low floor lets slider re-filter without re-running ONNX
+
+    const cx = at(0, i);
+    const cy = at(1, i);
+    const bw = at(2, i);
+    const bh = at(3, i);
+
+    const x1 = Math.max(0, (cx - bw / 2 - frame.padX) / frame.scale);
+    const y1 = Math.max(0, (cy - bh / 2 - frame.padY) / frame.scale);
+    const x2 = Math.min(origW, (cx + bw / 2 - frame.padX) / frame.scale);
+    const y2 = Math.min(origH, (cy + bh / 2 - frame.padY) / frame.scale);
+    if (x2 <= x1 || y2 <= y1) continue;
+
+    candidates.push({
+      modelId: model.id,
+      classId: bestCls,
+      label: model.labels[bestCls] || model.id,
+      score: bestScore,
+      x1,
+      y1,
+      x2,
+      y2,
+    });
   }
 
-  async function run(photo, model, confidence) {
-    const session = await ort.InferenceSession.create(model.file, {executionProviders:["wasm"]});
-    let frame, result;
-    try {
-      frame = prepare(photo, model.size);
-      result = await session.run({[session.inputNames[0]]: frame.tensor});
-      return decode(result[session.outputNames[0]], model, frame, confidence);
-    } finally {
-      frame?.tensor.dispose();
-      if (result) Object.values(result).forEach(tensor => tensor.dispose());
-      await session.release();
-    }
+  return { boxes: nms(candidates, iouThresh), inferenceMs };
+}
+
+export function filterAndCount(boxes, threshold) {
+  const visible = boxes.filter((b) => b.score >= threshold);
+  const counts = {};
+  for (const b of visible) {
+    counts[b.label] = (counts[b.label] || 0) + 1;
   }
-  return {run};
-})();
+  return { visible, counts, total: visible.length };
+}
+
+export function drawAnnotated(canvas, sourceEl, origW, origH, boxes) {
+  canvas.width = origW;
+  canvas.height = origH;
+  const ctx = canvas.getContext("2d");
+  ctx.drawImage(sourceEl, 0, 0, origW, origH);
+
+  const lineW = Math.max(2, Math.round(Math.min(origW, origH) / 220));
+  const fontSize = Math.max(13, Math.round(Math.min(origW, origH) / 36));
+  ctx.font = `600 ${fontSize}px system-ui, -apple-system, sans-serif`;
+
+  for (const b of boxes) {
+    const color = CLASS_COLORS[b.label.toLowerCase()] || "#10b981";
+    const text = `${b.label} ${(b.score * 100).toFixed(1)}%`;
+    const pad = 5;
+    const tw = ctx.measureText(text).width + pad * 2;
+    const th = fontSize + pad * 2;
+    const ty = Math.max(0, b.y1 - th);
+
+    ctx.strokeStyle = color;
+    ctx.lineWidth = lineW;
+    ctx.strokeRect(b.x1, b.y1, b.x2 - b.x1, b.y2 - b.y1);
+
+    ctx.fillStyle = color;
+    ctx.fillRect(b.x1, ty, tw, th);
+
+    ctx.fillStyle = "#ffffff";
+    ctx.fillText(text, b.x1 + pad, ty + fontSize);
+  }
+}

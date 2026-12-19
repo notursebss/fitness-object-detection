@@ -1,36 +1,229 @@
 <!doctype html>
 <html lang="en">
 <head>
-  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#10392f"><link rel="icon" href="data:,">
-  <title>Photo detector</title><link rel="stylesheet" href="/style.css">
-  <script defer src="/vendor/ort.wasm.min.js"></script>
-  <script defer src="/detector.js"></script><script defer src="/app.js"></script>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Fitness Object Detection Dashboard</title>
+  <link rel="stylesheet" href="./style.css" />
 </head>
 <body>
-  <header><div class="mast"><span class="mark" aria-hidden="true">▣</span><span>Computer vision lab</span></div></header>
-  <main>
-    <h1>Photo detector</h1>
-    <p class="intro">Select a photo to locate objects and read their confidence scores.</p>
-    <div class="workbench">
-      <section class="tools" aria-label="Image and detector controls">
-        <label for="detector">Detector</label><select id="detector" disabled></select>
-        <label for="photo">Your photo</label>
-        <input type="file" id="photo" accept="image/jpeg,image/png,image/webp">
-        <p class="small" id="file-name">JPG, PNG or WebP</p>
-        <p class="label">Try a sample</p>
-        <div id="samples" class="samples"></div>
-        <label for="confidence" class="threshold">Confidence threshold <output id="threshold">25%</output></label>
-        <input type="range" id="confidence" min="5" max="95" step="5" value="25">
-        <button id="detect" class="primary" disabled>Detect objects</button>
-        <p class="status" id="status" role="status" aria-live="polite">Loading detectors…</p>
-      </section>
-      <section class="viewer" aria-label="Preview and detections">
-        <div class="preview" id="preview"><p id="empty">Your photo will appear here.</p><canvas id="result" hidden aria-label="Photo with detection boxes"></canvas></div>
-        <div class="results"><div class="result-heading"><h2>Detections</h2><span id="count">0 objects</span></div><ul id="list"></ul></div>
-      </section>
+  <header class="topbar">
+    <div class="brand">
+      <strong>Fitness Object Detector</strong>
+      <span id="storageBadge" class="badge">Local History</span>
     </div>
-    <footer>Photos are processed in this browser.<a href="/credits.html">Photo and software credits</a></footer>
+    <nav class="tabs" role="tablist">
+      <button class="nav-btn active" data-view="dashboard">Dashboard</button>
+      <button class="nav-btn" data-view="detect">Single Image</button>
+      <button class="nav-btn" data-view="batch">Batch Detection</button>
+      <button class="nav-btn" data-view="webcam">Live Webcam</button>
+      <button class="nav-btn" data-view="history">History</button>
+    </nav>
+  </header>
+
+  <main class="container">
+    <div id="globalBanner" class="banner hidden" role="alert"></div>
+
+    <!-- DASHBOARD -->
+    <section id="view-dashboard" class="view active">
+      <div class="page-head">
+        <div>
+          <h1>Dashboard</h1>
+          <p class="muted">Overview of M1 Gym, M2 Calisthenics, and M3 Bodybuilding detection activity.</p>
+        </div>
+        <div class="actions">
+          <button id="btnQuickBatch" class="btn secondary">Batch Upload</button>
+          <button id="btnQuickWebcam" class="btn primary">Open Live Webcam</button>
+        </div>
+      </div>
+
+      <div class="stats-grid">
+        <div class="card stat"><span>Total Saved Runs</span><strong id="dashRuns">0</strong></div>
+        <div class="card stat"><span>Total Objects Detected</span><strong id="dashObjects">0</strong></div>
+        <div class="card stat"><span>Avg Inference Time</span><strong id="dashAvgMs">0 ms</strong></div>
+        <div class="card stat"><span>Top Category</span><strong id="dashTopModel">—</strong></div>
+      </div>
+
+      <h2>Loaded Models</h2>
+      <div id="dashModels" class="models-grid"></div>
+
+      <h2>Recent Detections</h2>
+      <div class="card table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Time</th>
+              <th>Source</th>
+              <th>Model</th>
+              <th>Input</th>
+              <th>Threshold</th>
+              <th>Objects</th>
+              <th>Inference</th>
+            </tr>
+          </thead>
+          <tbody id="dashRecentBody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- SINGLE IMAGE DETECTION -->
+    <section id="view-detect" class="view">
+      <h1>Single Image Detection</h1>
+      <div class="card controls">
+        <label>Detector
+          <select id="singleModel"></select>
+        </label>
+        <label>Confidence: <strong id="singleThreshVal">25%</strong>
+          <input id="singleThresh" type="range" min="5" max="95" step="5" value="25" />
+        </label>
+        <label>Upload Image (JPG / PNG / WebP)
+          <input id="singleFile" type="file" accept="image/jpeg,image/png,image/webp" />
+        </label>
+        <div class="btn-row">
+          <button id="btnSingleRun" class="btn primary">Detect Objects</button>
+          <button id="btnSingleDownload" class="btn secondary" disabled>Download PNG</button>
+        </div>
+      </div>
+
+      <div id="singleStatus" class="status">Choose an image and click Detect Objects.</div>
+      <div class="result-bar">
+        <div id="singleCounts" class="chips"></div>
+        <span id="singleMeta" class="muted"></span>
+      </div>
+      <div class="card canvas-wrap">
+        <canvas id="singleCanvas"></canvas>
+      </div>
+    </section>
+
+    <!-- BATCH DETECTION -->
+    <section id="view-batch" class="view">
+      <h1>Batch Detection</h1>
+      <p class="muted">Select 2 or more images to run detection on every file separately, including zero-detection images.</p>
+      <div class="card controls">
+        <label>Detector
+          <select id="batchModel"></select>
+        </label>
+        <label>Confidence: <strong id="batchThreshVal">25%</strong>
+          <input id="batchThresh" type="range" min="5" max="95" step="5" value="25" />
+        </label>
+        <label>Select Multiple Images
+          <input id="batchFiles" type="file" accept="image/jpeg,image/png,image/webp" multiple />
+        </label>
+        <div class="btn-row">
+          <button id="btnBatchRun" class="btn primary">Run Batch</button>
+          <button id="btnBatchClear" class="btn secondary">Clear Results</button>
+        </div>
+      </div>
+
+      <div id="batchStatus" class="status">No batch running.</div>
+      <div id="batchGrid" class="batch-grid"></div>
+    </section>
+
+    <!-- LIVE WEBCAM DETECTION -->
+    <section id="view-webcam" class="view">
+      <h1>Live Webcam Detection</h1>
+      <p class="muted">Runs continuously in your browser using ONNX Runtime Web. Video frames never leave your device.</p>
+      <div class="card controls">
+        <label>Detector
+          <select id="camModel"></select>
+        </label>
+        <label>Camera
+          <select id="camFacing">
+            <option value="user">Front / Laptop Webcam</option>
+            <option value="environment">Rear / External Camera</option>
+          </select>
+        </label>
+        <label>Confidence: <strong id="camThreshVal">25%</strong>
+          <input id="camThresh" type="range" min="5" max="95" step="5" value="25" />
+        </label>
+        <div class="btn-row">
+          <button id="btnCamStart" class="btn primary">Start Camera</button>
+          <button id="btnCamStop" class="btn danger" disabled>Stop Camera</button>
+          <button id="btnCamSnapSave" class="btn secondary" disabled>Save Snapshot to History</button>
+          <button id="btnCamDownload" class="btn secondary" disabled>Download PNG</button>
+        </div>
+      </div>
+
+      <div id="camStatus" class="status">Camera stopped. Click Start Camera and allow browser permission.</div>
+      <div class="result-bar">
+        <div id="camCounts" class="chips"></div>
+        <div class="metrics-inline">
+          <span id="camMs" class="muted">Inference: —</span>
+          <span id="camFps" class="muted">FPS: —</span>
+        </div>
+      </div>
+      <div class="card canvas-wrap">
+        <video id="camVideo" autoplay playsinline muted class="hidden"></video>
+        <canvas id="camCanvas"></canvas>
+      </div>
+    </section>
+
+    <!-- DETECTION HISTORY -->
+    <section id="view-history" class="view">
+      <div class="page-head">
+        <div>
+          <h1>Detection History</h1>
+          <p class="muted"><span id="histCount">0</span> matching records saved.</p>
+        </div>
+        <div class="actions">
+          <button id="btnHistExport" class="btn secondary">Export CSV</button>
+          <button id="btnHistClear" class="btn danger">Clear History</button>
+        </div>
+      </div>
+
+      <div class="card controls">
+        <label>Search Filename
+          <input id="histSearch" type="search" placeholder="e.g. pullup, gym, webcam..." />
+        </label>
+        <label>Model
+          <select id="histModel">
+            <option value="all">All Models</option>
+          </select>
+        </label>
+        <label>Source
+          <select id="histSource">
+            <option value="all">All Sources</option>
+            <option value="upload">Single Upload</option>
+            <option value="batch">Batch</option>
+            <option value="camera">Live Webcam</option>
+          </select>
+        </label>
+      </div>
+
+      <div class="card table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Time</th>
+              <th>Source</th>
+              <th>Model</th>
+              <th>File / Label</th>
+              <th>Threshold</th>
+              <th>Counts</th>
+              <th>Inference</th>
+              <th>Actions</th>
+            </tr>
+          </thead>
+          <tbody id="histBody"></tbody>
+        </table>
+      </div>
+    </section>
   </main>
+
+  <!-- DETAILS MODAL -->
+  <div id="detailModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2 id="detailTitle">Detection Details</h2>
+        <button id="btnDetailClose" class="btn secondary">Close</button>
+      </div>
+      <div id="detailBody"></div>
+    </div>
+  </div>
+
+  <!-- PASTE YOUR EXISTING ONNX RUNTIME WEB <script src="./vendor/..."></script> TAG HERE -->
+  
+<script src="/vendor/ort.wasm.min.js"></script>
+  <script type="module" src="./app.js"></script>
 </body>
 </html>
