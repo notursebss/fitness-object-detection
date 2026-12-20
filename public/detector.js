@@ -1,12 +1,45 @@
+// public/detector.js
 const sessions = new Map();
+
+const CLASS_COLORS = {
+  gym: "#22c55e",
+  calisthenics: "#3b82f6",
+  bodybuilding: "#f97316",
+};
+
+const offscreen = document.createElement("canvas");
+const offCtx = offscreen.getContext("2d", { willReadFrequently: true });
+
+export async function loadModels() {
+  const res = await fetch("/api/models", { cache: "no-store" });
+  if (!res.ok) {
+    throw new Error(`Failed to load /api/models (HTTP ${res.status})`);
+  }
+  const raw = await res.json();
+  const list = Array.isArray(raw) ? raw : raw.models || raw.detectors || [];
+  if (!list.length) {
+    throw new Error("No models returned by /api/models.");
+  }
+  return list.map((m) => ({
+    id: String(m.id || m.name || m.title).toLowerCase(),
+    title: m.title || m.label || m.id,
+    file: m.file || m.path || m.url || `/models/${m.id}.onnx`,
+    size: Number(m.size || m.inputSize || 320),
+    labels: Array.isArray(m.labels) && m.labels.length
+      ? m.labels
+      : [m.label || m.id],
+  }));
+}
 
 export async function getSession(model) {
   if (!window.ort) {
     throw new Error("ONNX Runtime Web (ort) did not load. Check /vendor/ort.wasm.min.js.");
   }
   if (!sessions.has(model.id)) {
-    window.ort.env.wasm.wasmPaths = "/vendor/";
-    window.ort.env.wasm.numThreads = 1;
+    if (window.ort.env?.wasm) {
+      window.ort.env.wasm.wasmPaths = "/vendor/";
+      window.ort.env.wasm.numThreads = 1;
+    }
 
     const res = await fetch(model.file, { cache: "no-store" });
     if (!res.ok) {
@@ -29,52 +62,47 @@ export async function getSession(model) {
   return sessions.get(model.id);
 }
 
-function prepareLetterbox(source, origW, origH, size = 320) {
-  const canvas = document.createElement("canvas");
-  canvas.width = size;
-  canvas.height = size;
-  const ctx = canvas.getContext("2d");
+function prepareLetterbox(sourceEl, origW, origH, size = 320) {
+  offscreen.width = size;
+  offscreen.height = size;
+  offCtx.fillStyle = "rgb(114, 114, 114)";
+  offCtx.fillRect(0, 0, size, size);
 
-  ctx.fillStyle = "#727272";
-  ctx.fillRect(0, 0, size, size);
-
-  const srcW = source.videoWidth || source.naturalWidth || source.width || origW;
-  const srcH = source.videoHeight || source.naturalHeight || source.height || origH;
+  const srcW = sourceEl.videoWidth || sourceEl.naturalWidth || sourceEl.width || origW;
+  const srcH = sourceEl.videoHeight || sourceEl.naturalHeight || sourceEl.height || origH;
   const scale = Math.min(size / srcW, size / srcH);
   const drawW = Math.round(srcW * scale);
   const drawH = Math.round(srcH * scale);
   const padX = Math.floor((size - drawW) / 2);
   const padY = Math.floor((size - drawH) / 2);
 
-  ctx.drawImage(source, padX, padY, drawW, drawH);
+  offCtx.drawImage(sourceEl, 0, 0, srcW, srcH, padX, padY, drawW, drawH);
 
-  const imageData = ctx.getImageData(0, 0, size, size).data;
-  const planeSize = size * size;
-  const tensorData = new Float32Array(3 * planeSize);
-
-  for (let i = 0; i < planeSize; i++) {
-    const p = i * 4;
-    tensorData[i] = imageData[p] / 255;
-    tensorData[planeSize + i] = imageData[p + 1] / 255;
-    tensorData[2 * planeSize + i] = imageData[p + 2] / 255;
+  const { data } = offCtx.getImageData(0, 0, size, size);
+  const area = size * size;
+  const input = new Float32Array(3 * area);
+  for (let i = 0; i < area; i++) {
+    input[i] = data[i * 4] / 255;
+    input[area + i] = data[i * 4 + 1] / 255;
+    input[2 * area + i] = data[i * 4 + 2] / 255;
   }
 
   return {
-    tensor: new window.ort.Tensor("float32", tensorData, [1, 3, size, size]),
+    tensor: new window.ort.Tensor("float32", input, [1, 3, size, size]),
     scale,
     padX,
     padY,
     offsetX: padX,
     offsetY: padY,
-    srcW,
-    srcH,
+    origW: srcW,
+    origH: srcH,
   };
 }
 
-export function letterboxImage(source, size = 320) {
-  const srcW = source.videoWidth || source.naturalWidth || source.width;
-  const srcH = source.videoHeight || source.naturalHeight || source.height;
-  return prepareLetterbox(source, srcW, srcH, size);
+export function letterboxImage(sourceEl, size = 320) {
+  const srcW = sourceEl.videoWidth || sourceEl.naturalWidth || sourceEl.width;
+  const srcH = sourceEl.videoHeight || sourceEl.naturalHeight || sourceEl.height;
+  return prepareLetterbox(sourceEl, srcW, srcH, size);
 }
 
 function iou(a, b) {
@@ -85,22 +113,23 @@ function iou(a, b) {
   const inter = Math.max(0, x2 - x1) * Math.max(0, y2 - y1);
   const areaA = Math.max(0, a.x2 - a.x1) * Math.max(0, a.y2 - a.y1);
   const areaB = Math.max(0, b.x2 - b.x1) * Math.max(0, b.y2 - b.y1);
-  return inter / (areaA + areaB - inter + 1e-6);
+  const union = areaA + areaB - inter;
+  return union > 0 ? inter / union : 0;
 }
 
-function nms(boxes, iouThreshold = 0.45) {
-  const sorted = [...boxes].sort((a, b) => b.score - a.score);
-  const kept = [];
+function nms(candidates, iouThresh = 0.45) {
+  const sorted = [...candidates].sort((a, b) => b.score - a.score);
+  const keep = [];
   for (const box of sorted) {
-    if (kept.every((k) => k.label !== box.label || iou(k, box) < iouThreshold)) {
-      kept.push(box);
+    if (keep.every((k) => k.label !== box.label || iou(k, box) < iouThresh)) {
+      keep.push(box);
     }
   }
-  return kept;
+  return keep;
 }
 
 export async function detectElement(model, sourceEl, origW, origH, iouThresh = 0.45) {
-  const size = model.size || 320;
+  const size = Number(model.size || 320);
   const session = await getSession(model);
   const frame = prepareLetterbox(sourceEl, origW, origH, size);
 
@@ -115,10 +144,11 @@ export async function detectElement(model, sourceEl, origW, origH, iouThresh = 0
   const numBoxes = transposed ? d1 : d2;
   const numClasses = Math.max(1, channels - 4);
   const data = out.data;
-  const labels = Array.isArray(model.labels) && model.labels.length ? model.labels : [model.title || model.id];
+  const labels = Array.isArray(model.labels) && model.labels.length
+    ? model.labels
+    : [model.title || model.id];
 
-  const at = (ch, idx) =>
-    transposed ? data[idx * channels + ch] : data[ch * numBoxes + idx];
+  const at = (ch, idx) => (transposed ? data[idx * channels + ch] : data[ch * numBoxes + idx]);
   const candidates = [];
 
   for (let i = 0; i < numBoxes; i++) {
@@ -160,11 +190,29 @@ export async function detectElement(model, sourceEl, origW, origH, iouThresh = 0
   return { boxes: nms(candidates, iouThresh), inferenceMs };
 }
 
-export async function runDetection(model, source, options = {}) {
+export async function runDetection(model, sourceEl, options = {}) {
   const threshold = options.threshold ?? 0.25;
   const iouThreshold = options.iouThreshold ?? 0.45;
-  const srcW = source.videoWidth || source.naturalWidth || source.width;
-  const srcH = source.videoHeight || source.naturalHeight || source.height;
-  const { boxes } = await detectElement(model, source, srcW, srcH, iouThreshold);
+  const origW = sourceEl.videoWidth || sourceEl.naturalWidth || sourceEl.width;
+  const origH = sourceEl.videoHeight || sourceEl.naturalHeight || sourceEl.height;
+  const { boxes } = await detectElement(model, sourceEl, origW, origH, iouThreshold);
   return boxes.filter((box) => box.score >= threshold);
 }
+
+export function filterAndCount(boxes, threshold) {
+  const visible = boxes.filter((b) => b.score >= threshold);
+  const counts = {};
+  for (const b of visible) {
+    counts[b.label] = (counts[b.label] || 0) + 1;
+  }
+  return { visible, counts, total: visible.length };
+}
+
+export function drawAnnotated(canvas, sourceEl, origW, origH, boxes) {
+  canvas.width = origW;
+  canvas.height = origH;
+  const ctx = canvas.getContext("2d");
+  ctx.drawImage(sourceEl, 0, 0, origW, origH);
+
+  const lineW = Math.max(2, Math.round(Math.min(origW, origH) / 220));
+  const fontSize = Math.max(13, Math.round(Math.min(origW, origH) / 36
