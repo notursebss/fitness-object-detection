@@ -2,6 +2,7 @@ const fs = require("fs");
 const path = require("path");
 const http = require("http");
 
+// Load local .env into process.env (no external package needed)
 const envPath = path.join(__dirname, ".env");
 if (fs.existsSync(envPath)) {
   for (const line of fs.readFileSync(envPath, "utf8").split(/\r?\n/)) {
@@ -23,6 +24,9 @@ if (fs.existsSync(envPath)) {
   }
 }
 
+const configHandler = require("./api/config");
+const modelsHandler = require("./api/models");
+
 const MIME_TYPES = {
   ".html": "text/html; charset=utf-8",
   ".js": "application/javascript; charset=utf-8",
@@ -41,43 +45,27 @@ const MIME_TYPES = {
 
 const PORT = Number(process.env.PORT || 3000);
 const PUBLIC_DIR = path.join(__dirname, "public");
-const MODELS_JSON = path.join(__dirname, "models.json");
-
-function sendJson(res, status, payload) {
-  res.writeHead(status, {
-    "Content-Type": "application/json; charset=utf-8",
-    "Cache-Control": "no-store",
-  });
-  res.end(JSON.stringify(payload));
-}
 
 const server = http.createServer((req, res) => {
   const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
 
   if (url.pathname === "/api/models") {
-    try {
-      const models = JSON.parse(fs.readFileSync(MODELS_JSON, "utf8"));
-      return sendJson(res, 200, models);
-    } catch (err) {
-      return sendJson(res, 500, { error: err.message });
-    }
+    return modelsHandler(req, res);
   }
 
   if (url.pathname === "/api/config") {
-    const supabaseUrl = process.env.SUPABASE_URL || "";
-    const supabaseAnonKey = process.env.SUPABASE_ANON_KEY || "";
-    return sendJson(res, 200, {
-      supabaseUrl,
-      supabaseAnonKey,
-      authEnabled: Boolean(supabaseUrl && supabaseAnonKey),
-    });
+    return configHandler(req, res);
   }
 
   const relPath = url.pathname === "/" ? "/index.html" : url.pathname;
   const safePath = path.normalize(relPath).replace(/^(\.\.[/\\])+/, "");
   const filePath = path.join(PUBLIC_DIR, safePath);
 
-  if (!filePath.startsWith(PUBLIC_DIR) || !fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
+  if (
+    !filePath.startsWith(PUBLIC_DIR) ||
+    !fs.existsSync(filePath) ||
+    fs.statSync(filePath).isDirectory()
+  ) {
     res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
     return res.end("Not found");
   }
