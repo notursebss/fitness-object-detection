@@ -1,5 +1,5 @@
 // public/app.js
-import { loadModels, detectElement, filterAndCount, drawAnnotated } from "./detector.js";
+import { getSession, letterboxImage, runDetection } from "./detector.js";
 
 const STORAGE_KEY = "fitness_detector_history_v1";
 const ALLOWED_TYPES = new Set(["image/jpeg", "image/png", "image/webp"]);
