@@ -215,4 +215,25 @@ export function drawAnnotated(canvas, sourceEl, origW, origH, boxes) {
   ctx.drawImage(sourceEl, 0, 0, origW, origH);
 
   const lineW = Math.max(2, Math.round(Math.min(origW, origH) / 220));
-  const fontSize = Math.max(13, Math.round(Math.min(origW, origH) / 36
+  const fontSize = Math.max(13, Math.round(Math.min(origW, origH) / 36));
+  ctx.font = `600 ${fontSize}px system-ui, -apple-system, sans-serif`;
+
+  for (const b of boxes) {
+    const color = CLASS_COLORS[String(b.label || "").toLowerCase()] || "#10b981";
+    const text = `${b.label} ${(b.score * 100).toFixed(1)}%`;
+    const pad = 5;
+    const tw = ctx.measureText(text).width + pad * 2;
+    const th = fontSize + pad * 2;
+    const ty = Math.max(0, b.y1 - th);
+
+    ctx.strokeStyle = color;
+    ctx.lineWidth = lineW;
+    ctx.strokeRect(b.x1, b.y1, b.x2 - b.x1, b.y2 - b.y1);
+
+    ctx.fillStyle = color;
+    ctx.fillRect(b.x1, ty, tw, th);
+
+    ctx.fillStyle = "#ffffff";
+    ctx.fillText(text, b.x1 + pad, ty + fontSize);
+  }
+}
